@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -78,6 +79,8 @@ func rconDial(ctx context.Context, host string, port int, password string, timeo
 	if err != nil {
 		return nil, err
 	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	ok := false
 	defer func() {
 		if !ok {
@@ -92,6 +95,9 @@ func rconDial(ctx context.Context, host string, port int, password string, timeo
 	}
 	if err := c.authenticate(password, timeout); err != nil {
 		return nil, err
+	}
+	if !stop() {
+		return nil, ctx.Err()
 	}
 	ok = true
 	return c, nil
@@ -123,6 +129,9 @@ func (c *rconConn) authenticate(password string, timeout time.Duration) error {
 		}
 		if requestID == -1 {
 			return errRconAuth
+		}
+		if requestID != authID {
+			return errRconFormat
 		}
 		return nil
 	}
@@ -187,6 +196,9 @@ func (c *rconConn) collect(commandID, markerID int32, deadline time.Time) (strin
 		if err != nil {
 			if isRconTimeout(err) {
 				if time.Now().Before(deadline) {
+					if !sawCommandPacket {
+						return "", errRconTimeout
+					}
 					// Quiet gap (or a server that ignores the marker).
 					c.needsFlush = false
 					return string(out), nil
@@ -281,7 +293,10 @@ func (c *rconConn) readPacket(timeout time.Duration) (int32, int32, []byte, erro
 	_ = c.conn.SetReadDeadline(time.Now().Add(timeout))
 
 	var sizeBuf [4]byte
-	if _, err := io.ReadFull(c.conn, sizeBuf[:]); err != nil {
+	if n, err := io.ReadFull(c.conn, sizeBuf[:]); err != nil {
+		if n != 0 {
+			return 0, 0, nil, errRconFormat
+		}
 		return 0, 0, nil, err
 	}
 	dataSize := int(int32(binary.LittleEndian.Uint32(sizeBuf[:])))
@@ -293,7 +308,7 @@ func (c *rconConn) readPacket(timeout time.Duration) (int32, int32, []byte, erro
 	}
 	body := c.readbuf[:dataSize]
 	if _, err := io.ReadFull(c.conn, body); err != nil {
-		return 0, 0, nil, err
+		return 0, 0, nil, errRconFormat
 	}
 	requestID := int32(binary.LittleEndian.Uint32(body[0:4]))
 	respType := int32(binary.LittleEndian.Uint32(body[4:8]))
@@ -509,7 +524,88 @@ type rconTask struct {
 	IsTest   bool
 }
 
+type directSession struct {
+	addr string
+	key  [32]byte
+	conn *rconConn
+	idle *time.Timer
+}
+
+// send already serializes requests per server. Remove the idle entry while
+// in use so its timer cannot close the socket in the middle of an exchange.
+func (s *rconService) directCommand(ctx context.Context, e *ServerEntry, cmd string) (string, error) {
+	addr := net.JoinHostPort(e.RconHost, strconv.Itoa(e.RconPort))
+	key := sha256.Sum256([]byte(e.RconPass))
+	s.mu.Lock()
+	cached := s.direct[e.ID]
+	delete(s.direct, e.ID)
+	s.mu.Unlock()
+	if cached != nil {
+		cached.idle.Stop()
+		if cached.key != key || cached.addr != addr {
+			cached.conn.Close()
+			cached = nil
+		}
+	}
+	if cached == nil {
+		conn, err := rconDial(ctx, e.RconHost, e.RconPort, e.RconPass, 8*time.Second)
+		if err != nil {
+			return "", err
+		}
+		cached = &directSession{addr: addr, key: key, conn: conn}
+	}
+	conn := cached.conn
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	text, err := conn.exec(cmd, rconCommandTimeout)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !stop() || ctx.Err() != nil || err != nil || conn.dead {
+		conn.Close()
+		return text, err
+	}
+	// A timer that has already fired may still be waiting for mu. Give each
+	// idle period its own identity so the old callback cannot close a new lease.
+	cached = &directSession{addr: addr, key: key, conn: conn}
+	s.direct[e.ID] = cached
+	cached.idle = time.AfterFunc(5*time.Minute, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.direct[e.ID] == cached {
+			delete(s.direct, e.ID)
+			conn.Close()
+		}
+	})
+	return text, nil
+}
+
+func (s *rconService) forget(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cancel := s.cancels[id]; cancel != nil {
+		cancel()
+	}
+	if entry := s.direct[id]; entry != nil {
+		entry.idle.Stop()
+		entry.conn.Close()
+		delete(s.direct, id)
+	}
+}
+
+func (s *rconService) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, cancel := range s.cancels {
+		cancel()
+	}
+	for _, entry := range s.direct {
+		entry.idle.Stop()
+		entry.conn.Close()
+	}
+	clear(s.direct)
+}
+
 type rconService struct {
+	direct   map[string]*directSession
 	w        *app.Window
 	mu       sync.Mutex
 	inflight map[string]bool               // per server, only one request at a time
@@ -522,6 +618,7 @@ type rconService struct {
 func newRconService(w *app.Window) *rconService {
 	return &rconService{
 		w:        w,
+		direct:   make(map[string]*directSession),
 		inflight: map[string]bool{},
 		cancels:  map[string]context.CancelFunc{},
 		logs:     map[string][]logLine{},
@@ -648,11 +745,12 @@ func (s *rconService) send(e *ServerEntry, cmd string, isTest bool) {
 
 	task := *e
 	go func() {
+		defer cancel()
 		start := time.Now()
 		var text string
 		var err error
 		if task.Mode == modeDirect {
-			text, err = execDirect(ctx, &task, cmd)
+			text, err = s.directCommand(ctx, &task, cmd)
 		} else {
 			text, err = execDaemon(ctx, &task, cmd)
 		}

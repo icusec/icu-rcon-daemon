@@ -393,6 +393,7 @@ func (u *ui) handleEvents(gtx layout.Context) {
 				if err := u.st.delete(u.deleteID); err != nil {
 					u.formErr = err.Error()
 				} else {
+					u.net.forget(u.deleteID)
 					if u.deleteID == u.sel {
 						u.selectServer("")
 					}

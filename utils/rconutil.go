@@ -1,12 +1,15 @@
 package utils
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"time"
 )
@@ -55,6 +58,8 @@ const (
 // Config tunes the network behaviour of a RemoteConsole. The zero value is
 // valid and selects the defaults.
 type Config struct {
+	// RequireResponse treats silence before the first packet as a timeout.
+	RequireResponse bool
 	// DialTimeout bounds the TCP handshake.
 	DialTimeout time.Duration
 	// AuthTimeout bounds the whole authentication exchange.
@@ -101,10 +106,10 @@ var (
 )
 
 // RemoteConsole is one Source RCON connection. Exec serialises command
-// exchanges internally, so concurrent calls are safe; the daemon still uses
-// one connection per HTTP request (one for a whole batch).
+// exchanges internally, so concurrent calls are safe.
 type RemoteConsole struct {
 	conn    net.Conn
+	reader  *bufio.Reader
 	cfg     Config
 	readbuf []byte
 
@@ -134,6 +139,11 @@ func Dial(host, password string) (*RemoteConsole, error) {
 // DialWithConfig is Dial with explicit timeouts. On any handshake failure the
 // socket is closed, so a failed authentication never leaks a connection.
 func DialWithConfig(host, password string, cfg Config) (*RemoteConsole, error) {
+	return DialContext(context.Background(), host, password, cfg)
+}
+
+// DialContext also interrupts the authentication exchange on cancellation.
+func DialContext(ctx context.Context, host, password string, cfg Config) (*RemoteConsole, error) {
 	cfg = cfg.withDefaults()
 
 	dialTimeout := cfg.DialTimeout
@@ -147,11 +157,13 @@ func DialWithConfig(host, password string, cfg Config) (*RemoteConsole, error) {
 	}
 
 	dialer := net.Dialer{Timeout: dialTimeout}
-	conn, err := dialer.Dial("tcp", host)
+	conn, err := dialer.DialContext(ctx, "tcp", host)
 	if err != nil {
 		return nil, err
 	}
 
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	ok := false
 	defer func() {
 		if !ok {
@@ -161,6 +173,7 @@ func DialWithConfig(host, password string, cfg Config) (*RemoteConsole, error) {
 
 	r := &RemoteConsole{
 		conn:    conn,
+		reader:  bufio.NewReader(conn),
 		cfg:     cfg,
 		readbuf: make([]byte, maxPacketBytes),
 		// Start somewhere random so a reused connection or a restarted daemon
@@ -176,6 +189,9 @@ func DialWithConfig(host, password string, cfg Config) (*RemoteConsole, error) {
 		return nil, err
 	}
 
+	if !stop() {
+		return nil, ctx.Err()
+	}
 	ok = true
 	return r, nil
 }
@@ -220,7 +236,7 @@ func (r *RemoteConsole) Exec(cmd string, timeout time.Duration) (string, error) 
 	if err := r.writeCmd(commandID, cmdExecCommand, cmd, timeLeft(deadline)); err != nil {
 		return "", r.fail(err)
 	}
-	return r.collect(commandID, markerID, deadline)
+	return r.collect(commandID, markerID, deadline, strings.EqualFold(strings.TrimSpace(cmd), "listplayers"))
 }
 
 // Close closes the underlying socket.
@@ -272,6 +288,9 @@ func (r *RemoteConsole) authenticate(password string, deadline time.Time) error 
 		if requestID == -1 {
 			return ErrAuthFailed
 		}
+		if requestID != authID {
+			return ErrInvalidAuthResponse
+		}
 		return nil
 	}
 	return ErrInvalidAuthResponse
@@ -279,7 +298,7 @@ func (r *RemoteConsole) authenticate(password string, deadline time.Time) error 
 
 // collect reads packets until the response ends: either the server mirrors the
 // empty end marker after at least one data packet, or the stream goes quiet.
-func (r *RemoteConsole) collect(commandID, markerID int32, deadline time.Time) (string, error) {
+func (r *RemoteConsole) collect(commandID, markerID int32, deadline time.Time, roster bool) (string, error) {
 	var out []byte
 	sawCommandPacket := false
 
@@ -298,10 +317,17 @@ func (r *RemoteConsole) collect(commandID, markerID int32, deadline time.Time) (
 			wait = left
 		}
 
-		requestID, respType, body, err := r.readPacket(wait)
+		var rosterID int32
+		if roster {
+			rosterID = commandID
+		}
+		requestID, respType, body, err := r.readFrame(wait, rosterID)
 		if err != nil {
 			if isTimeout(err) {
 				if time.Now().Before(deadline) {
+					if !sawCommandPacket && r.cfg.RequireResponse {
+						return "", ErrResponseTimeout
+					}
 					// Genuine silence after the response started (or a server
 					// that does not mirror the marker): the response is done.
 					r.needsFlush = false
@@ -347,7 +373,11 @@ func (r *RemoteConsole) collect(commandID, markerID int32, deadline time.Time) (
 			// output instead of racing it. Servers that ignore the marker
 			// simply fall back to the quiet gap below, so a failed write is
 			// not fatal for the data already collected.
-			_ = r.writeCmd(markerID, respResponse, "", timeLeft(deadline))
+			if !roster {
+				if err := r.writeCmd(markerID, respResponse, "", timeLeft(deadline)); err != nil {
+					r.dead = true
+				}
+			}
 		}
 
 		if len(out)+len(body) > maxResponseBytes {
@@ -409,8 +439,12 @@ func (r *RemoteConsole) writeCmd(id, cmdType int32, body string, timeout time.Du
 
 // readPacket reads exactly one packet: a 4-byte little-endian size followed by
 // the payload. The returned body aliases the internal read buffer; callers must
-// copy it before the next read. A timeout leaves the connection usable.
+// copy it before the next read. Only a timeout between frames is a quiet gap.
 func (r *RemoteConsole) readPacket(timeout time.Duration) (int32, int32, []byte, error) {
+	return r.readFrame(timeout, 0)
+}
+
+func (r *RemoteConsole) readFrame(timeout time.Duration, rosterID int32) (int32, int32, []byte, error) {
 	r.readmu.Lock()
 	defer r.readmu.Unlock()
 
@@ -420,7 +454,10 @@ func (r *RemoteConsole) readPacket(timeout time.Duration) (int32, int32, []byte,
 	_ = r.conn.SetReadDeadline(time.Now().Add(timeout))
 
 	var sizeBuf [4]byte
-	if _, err := io.ReadFull(r.conn, sizeBuf[:]); err != nil {
+	if n, err := io.ReadFull(r.reader, sizeBuf[:]); err != nil {
+		if n > 0 {
+			return 0, 0, nil, ErrUnexpectedFormat
+		}
 		return 0, 0, nil, err
 	}
 	dataSize := int(int32(binary.LittleEndian.Uint32(sizeBuf[:])))
@@ -432,8 +469,25 @@ func (r *RemoteConsole) readPacket(timeout time.Duration) (int32, int32, []byte,
 	}
 
 	body := r.readbuf[:dataSize]
-	if _, err := io.ReadFull(r.conn, body); err != nil {
-		return 0, 0, nil, err
+	if _, err := io.ReadFull(r.reader, body); err != nil {
+		return 0, 0, nil, ErrUnexpectedFormat
+	}
+	// Some servers advertise character counts for UTF-8 player lists. Only
+	// extend the current response, and stop at its two NUL terminators.
+	if rosterID != 0 && int32(binary.LittleEndian.Uint32(body)) == rosterID && binary.LittleEndian.Uint32(body[4:]) == respResponse {
+		if !bytes.HasSuffix(body, []byte{0, 0}) && bytes.IndexByte(body[8:len(body)-1], 0) >= 0 {
+			return 0, 0, nil, ErrUnexpectedFormat
+		}
+		for !bytes.HasSuffix(body, []byte{0, 0}) {
+			if len(body) == maxPacketBytes {
+				return 0, 0, nil, ErrUnexpectedFormat
+			}
+			next, err := r.reader.ReadByte()
+			if err != nil || (body[len(body)-1] == 0 && next != 0) {
+				return 0, 0, nil, ErrUnexpectedFormat
+			}
+			body = append(body, next)
+		}
 	}
 	return decodePacket(body)
 }

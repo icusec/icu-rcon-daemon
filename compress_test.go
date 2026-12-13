@@ -106,7 +106,7 @@ func TestCompressedJSONResponses(t *testing.T) {
 	body, _ := json.Marshal(RCONRequest{
 		IP: host, Port: port, Passwd: "pw", Msg: "listgamemodeproperties", Auth: "k",
 	})
-	h := rconHandler("k")
+	h := testPool(t).rconHandler("k")
 
 	for _, coding := range []string{"zstd", "br", "gzip"} {
 		t.Run(coding, func(t *testing.T) {
@@ -143,7 +143,7 @@ func TestCompressionHeaderVariants(t *testing.T) {
 	})
 	host, port := splitAddr(t, addr)
 	body, _ := json.Marshal(RCONRequest{IP: host, Port: port, Passwd: "pw", Msg: "list", Auth: "k"})
-	h := rconHandler("k")
+	h := testPool(t).rconHandler("k")
 
 	t.Run("no header stays identity", func(t *testing.T) {
 		w := postRCON(t, h, "/api/icu/daemon/rcon", string(body))
@@ -189,7 +189,7 @@ func TestSmallResponseNotCompressed(t *testing.T) {
 	host, port := splitAddr(t, addr)
 	body, _ := json.Marshal(RCONRequest{IP: host, Port: port, Passwd: "pw", Msg: "list", Auth: "k"})
 
-	w := postRCONEncoding(t, rconHandler("k"), "/api/icu/daemon/rcon", string(body), "gzip")
+	w := postRCONEncoding(t, testPool(t).rconHandler("k"), "/api/icu/daemon/rcon", string(body), "gzip")
 	if got := w.Header().Get("Content-Encoding"); got != "" {
 		t.Fatalf("small response must stay identity, got %q", got)
 	}
@@ -203,7 +203,7 @@ func TestNotAcceptable(t *testing.T) {
 	req.Header.Set("Accept-Encoding", "identity;q=0, gzip;q=0, br;q=0, zstd;q=0")
 	w := httptest.NewRecorder()
 
-	acceptEncodingMiddleware(rconHandler("k")).ServeHTTP(w, req)
+	acceptEncodingMiddleware(testPool(t).rconHandler("k")).ServeHTTP(w, req)
 	if w.Code != http.StatusNotAcceptable {
 		t.Fatalf("code = %d, want 406", w.Code)
 	}

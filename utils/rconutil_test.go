@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"errors"
@@ -489,5 +490,33 @@ func TestFailedAuthClosesConn(t *testing.T) {
 		// good: server observed the closed connection
 	case <-time.After(5 * time.Second):
 		t.Fatal("connection was not closed after failed auth (leak)")
+	}
+}
+
+func TestRosterFrameBoundary(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	r := &RemoteConsole{conn: client, reader: bufio.NewReader(client), readbuf: make([]byte, maxPacketBytes)}
+	var stream bytes.Buffer
+	for _, id := range []int32{1, 2} {
+		for _, n := range []int32{11, id, respResponse} {
+			if err := binary.Write(&stream, binary.LittleEndian, n); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if id == 1 {
+			stream.WriteString("猫")
+		} else {
+			stream.WriteString("x")
+		}
+		stream.Write([]byte{0, 0})
+	}
+	go func() { _, _ = server.Write(stream.Bytes()) }()
+	for i, want := range []string{"猫", "x"} {
+		id, _, body, err := r.readFrame(time.Second, 1)
+		if err != nil || int(id) != i+1 || string(body) != want {
+			t.Fatalf("frame %d: %q %v", i, body, err)
+		}
 	}
 }

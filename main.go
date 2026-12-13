@@ -93,7 +93,7 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
 	return json.NewDecoder(r.Body).Decode(dst)
 }
 
-func rconHandler(authKey string) http.HandlerFunc {
+func (p *sessionPool) rconHandler(authKey string) http.HandlerFunc {
 	m := t()
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -127,14 +127,17 @@ func rconHandler(authKey string) http.HandlerFunc {
 		}
 
 		start := time.Now()
-		conn, err := utils.Dial(targetAddr(req.IP, req.Port), req.Passwd)
+		addr := targetAddr(req.IP, req.Port)
+		ctx, cancel := context.WithTimeout(r.Context(), singleCommandTimeout+20*time.Second)
+		defer cancel()
+		conn, err := p.acquire(ctx, addr, req.Passwd)
 		if err != nil {
 			writeJSON(w, r, RCONResponse{Status: 0, Msg: fmt.Sprintf(m.FailedConnectRCON, err)})
 			return
 		}
-		defer conn.Close()
+		defer p.release(addr, conn)
 
-		response, err := conn.Exec(req.Msg, singleCommandTimeout)
+		response, err := conn.exec(ctx, req.Msg, singleCommandTimeout)
 		if err != nil {
 			failMsg := fmt.Sprintf(m.FailedExecRCON, err)
 			if errors.Is(err, utils.ErrConnectionClosed) ||
@@ -142,12 +145,12 @@ func rconHandler(authKey string) http.HandlerFunc {
 				errors.Is(err, utils.ErrResponseTooLong) {
 				failMsg = fmt.Sprintf(m.FailedReadRCON, err)
 			}
-			log.Printf("%s:%d <- %q failed: %v", strings.TrimSpace(req.IP), req.Port, req.Msg, err)
+			log.Printf("%s:%d failed: %v", strings.TrimSpace(req.IP), req.Port, err)
 			writeJSON(w, r, RCONResponse{Status: 0, Msg: failMsg})
 			return
 		}
 
-		log.Printf("%s:%d <- %q (%dms, %d bytes)", strings.TrimSpace(req.IP), req.Port, req.Msg,
+		log.Printf("%s:%d (%dms, %d bytes)", strings.TrimSpace(req.IP), req.Port,
 			time.Since(start).Milliseconds(), len(response))
 		writeJSON(w, r, RCONResponse{Status: 1, Msg: response})
 	}
@@ -155,9 +158,8 @@ func rconHandler(authKey string) http.HandlerFunc {
 
 // rconBatchHandler runs several read-only commands over a single RCON
 // connection. The response always mirrors the request: results[i] belongs to
-// msgs[i]. A failing command yields status 0 for that entry and does not abort
-// the remaining commands.
-func rconBatchHandler(authKey string) http.HandlerFunc {
+// msgs[i]. A broken session fails the remaining entries without replay.
+func (p *sessionPool) rconBatchHandler(authKey string) http.HandlerFunc {
 	m := t()
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -204,11 +206,10 @@ func rconBatchHandler(authKey string) http.HandlerFunc {
 		deadline := start.Add(batchTimeout)
 		results := make([]RCONBatchResult, len(req.Msgs))
 
-		conn, err := utils.DialWithConfig(targetAddr(req.IP, req.Port), req.Passwd, utils.Config{
-			// One deadline covers the handshake, so connect + auth can never
-			// consume the command budget twice over.
-			Deadline: deadline,
-		})
+		addr := targetAddr(req.IP, req.Port)
+		ctx, cancel := context.WithDeadline(r.Context(), deadline)
+		defer cancel()
+		conn, err := p.acquire(ctx, addr, req.Passwd)
 		if err != nil {
 			// The endpoint is supported, but the target is not reachable. Every
 			// command is reported as failed; the request shape stays valid so
@@ -222,14 +223,14 @@ func rconBatchHandler(authKey string) http.HandlerFunc {
 			writeJSON(w, r, RCONBatchResponse{Status: 1, Results: results})
 			return
 		}
-		defer conn.Close()
+		defer p.release(addr, conn)
 
 		for i, cmd := range req.Msgs {
 			if left := time.Until(deadline); left <= 0 {
 				results[i] = RCONBatchResult{Status: 0, Msg: m.BatchTimeout}
 				continue
 			}
-			text, err := conn.Exec(cmd, timeLeft(deadline))
+			text, err := conn.exec(ctx, cmd, timeLeft(deadline))
 			if err != nil {
 				results[i] = RCONBatchResult{Status: 0, Msg: err.Error()}
 				continue
@@ -262,13 +263,18 @@ func main() {
 	}
 
 	m := t()
+	pool := newSessionPool()
+	defer pool.close()
 	serveMux := http.NewServeMux()
-	serveMux.Handle("/api/icu/daemon/rcon", acceptEncodingMiddleware(rconHandler(cfg.AuthKey)))
-	serveMux.Handle("/api/icu/daemon/rcon/batch", acceptEncodingMiddleware(rconBatchHandler(cfg.AuthKey)))
+	serveMux.Handle("/api/icu/daemon/rcon", acceptEncodingMiddleware(pool.rconHandler(cfg.AuthKey)))
+	serveMux.Handle("/api/icu/daemon/rcon/batch", acceptEncodingMiddleware(pool.rconBatchHandler(cfg.AuthKey)))
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	srv := &http.Server{
-		Addr:    ":" + cfg.Port,
-		Handler: serveMux,
+		BaseContext: func(net.Listener) context.Context { return ctx },
+		Addr:        ":" + cfg.Port,
+		Handler:     serveMux,
 		// Timeouts keep the daemon stable against slow or broken clients.
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
@@ -277,9 +283,6 @@ func main() {
 		IdleTimeout:    60 * time.Second,
 		MaxHeaderBytes: 1 << 20,
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	done := make(chan error, 1)
 	go func() { done <- srv.ListenAndServe() }()

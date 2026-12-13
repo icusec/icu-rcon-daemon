@@ -1,8 +1,8 @@
 package main
 
 import (
-	"image"
 	"fmt"
+	"image"
 	"strconv"
 	"strings"
 
@@ -120,6 +120,7 @@ func (u *ui) saveDialogForm() {
 		return
 	}
 	u.closeDialog()
+	u.net.forget(u.editID)
 	u.reloadStore(u.editID)
 	u.toastMsg("√ " + L.Save)
 }
@@ -386,7 +387,7 @@ func (u *ui) layoutDetailsDialog(gtx layout.Context) layout.Dimensions {
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Left: unit.Dp(20), Top: unit.Dp(2)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return pillButtonLayout(gtx, u.th, pillButton{
-						C: &u.btnShow,
+						C:    &u.btnShow,
 						Text: orElse(u.showPass, L.HidePass, L.ShowPass) + " " + L.FieldRPass,
 						Kind: btnSubtle, Small: true,
 					})

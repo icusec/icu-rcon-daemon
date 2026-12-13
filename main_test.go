@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -20,6 +23,8 @@ import (
 // replies into many packets, mirror the empty end marker like Sandstorm, send a
 // stray packet before the auth reply, or drop the connection on demand.
 type fakeRCON struct {
+	authCount atomic.Int32
+	commands  atomic.Int32
 	password  string
 	reply     func(cmd string) []byte // nil means "send no reply"
 	chunk     int                     // >0 splits each reply into packets of at most chunk bytes
@@ -56,6 +61,7 @@ func (s *fakeRCON) serve(conn net.Conn) {
 		}
 		switch typ {
 		case 3: // auth
+			s.authCount.Add(1)
 			if s.strayAuth {
 				if writeTestPacket(conn, reqid, 0, nil) != nil {
 					return
@@ -75,6 +81,7 @@ func (s *fakeRCON) serve(conn net.Conn) {
 				}
 			}
 		case 2: // exec
+			s.commands.Add(1)
 			cmd := string(body)
 			if s.dropOnCmd == cmd {
 				return
@@ -207,7 +214,7 @@ func TestRconHandlerEndToEnd(t *testing.T) {
 	host, port := splitAddr(t, addr)
 
 	body, _ := json.Marshal(RCONRequest{IP: host, Port: port, Passwd: "pw", Msg: "list", Auth: "key123"})
-	w := postRCON(t, rconHandler("key123"), "/api/icu/daemon/rcon", string(body))
+	w := postRCON(t, testPool(t).rconHandler("key123"), "/api/icu/daemon/rcon", string(body))
 	if w.Code != http.StatusOK {
 		t.Fatalf("code=%d body=%s", w.Code, w.Body.String())
 	}
@@ -230,7 +237,7 @@ func TestRconHandlerMultiPacket(t *testing.T) {
 	host, port := splitAddr(t, addr)
 
 	body, _ := json.Marshal(RCONRequest{IP: host, Port: port, Passwd: "pw", Msg: "listgamemodeproperties", Auth: "k"})
-	w := postRCON(t, rconHandler("k"), "/api/icu/daemon/rcon", string(body))
+	w := postRCON(t, testPool(t).rconHandler("k"), "/api/icu/daemon/rcon", string(body))
 	resp := decodeResponse(t, w)
 	if resp.Status != 1 {
 		t.Fatalf("status=%d msg=%q", resp.Status, resp.Msg)
@@ -251,7 +258,7 @@ func TestRconHandlerNoMarker(t *testing.T) {
 
 	body, _ := json.Marshal(RCONRequest{IP: host, Port: port, Passwd: "pw", Msg: "list", Auth: "k"})
 	start := time.Now()
-	w := postRCON(t, rconHandler("k"), "/api/icu/daemon/rcon", string(body))
+	w := postRCON(t, testPool(t).rconHandler("k"), "/api/icu/daemon/rcon", string(body))
 	resp := decodeResponse(t, w)
 	if resp.Status != 1 || resp.Msg != "OK:list" {
 		t.Fatalf("resp=%+v", resp)
@@ -275,7 +282,7 @@ func TestRconHandlerRawListPlayers(t *testing.T) {
 	host, port := splitAddr(t, addr)
 
 	body, _ := json.Marshal(RCONRequest{IP: host, Port: port, Passwd: "pw", Msg: "listplayers", Auth: "k"})
-	w := postRCON(t, rconHandler("k"), "/api/icu/daemon/rcon", string(body))
+	w := postRCON(t, testPool(t).rconHandler("k"), "/api/icu/daemon/rcon", string(body))
 	resp := decodeResponse(t, w)
 	if resp.Status != 1 || resp.Msg != string(raw) {
 		t.Fatalf("resp=%q", resp.Msg)
@@ -285,7 +292,7 @@ func TestRconHandlerRawListPlayers(t *testing.T) {
 func TestRconHandlerBadAuth(t *testing.T) {
 	startFakeRCON(t, &fakeRCON{password: "pw", mirror: true})
 	body, _ := json.Marshal(RCONRequest{IP: "127.0.0.1", Port: 1, Passwd: "pw", Msg: "list", Auth: "WRONG"})
-	w := postRCON(t, rconHandler("key123"), "/api/icu/daemon/rcon", string(body))
+	w := postRCON(t, testPool(t).rconHandler("key123"), "/api/icu/daemon/rcon", string(body))
 	if w.Code != http.StatusOK {
 		t.Fatalf("code=%d", w.Code)
 	}
@@ -297,7 +304,7 @@ func TestRconHandlerBadAuth(t *testing.T) {
 
 func TestRconHandlerUnreachable(t *testing.T) {
 	body, _ := json.Marshal(RCONRequest{IP: "127.0.0.1", Port: 1, Passwd: "x", Msg: "list", Auth: "k"})
-	w := postRCON(t, rconHandler("k"), "/api/icu/daemon/rcon", string(body))
+	w := postRCON(t, testPool(t).rconHandler("k"), "/api/icu/daemon/rcon", string(body))
 	resp := decodeResponse(t, w)
 	if resp.Status != 0 || resp.Msg == "" {
 		t.Fatalf("resp=%+v", resp)
@@ -305,7 +312,7 @@ func TestRconHandlerUnreachable(t *testing.T) {
 }
 
 func TestRconHandlerValidation(t *testing.T) {
-	h := rconHandler("k")
+	h := testPool(t).rconHandler("k")
 	cases := []struct {
 		name string
 		req  RCONRequest
@@ -338,14 +345,14 @@ func TestRconHandlerValidation(t *testing.T) {
 func TestRconHandlerMethodNotAllowed(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/api/icu/daemon/rcon", nil)
 	w := httptest.NewRecorder()
-	rconHandler("k")(w, req)
+	testPool(t).rconHandler("k")(w, req)
 	if w.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("code=%d", w.Code)
 	}
 }
 
 func TestRconHandlerBadJSON(t *testing.T) {
-	w := postRCON(t, rconHandler("k"), "/api/icu/daemon/rcon", "{not json")
+	w := postRCON(t, testPool(t).rconHandler("k"), "/api/icu/daemon/rcon", "{not json")
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("code=%d", w.Code)
 	}
@@ -368,7 +375,7 @@ func TestRconBatchEndpoint(t *testing.T) {
 
 	msgs := []string{"listplayers", "gamemodeproperty NumPlayers", "listgamemodeproperties ServerHostname"}
 	body, _ := json.Marshal(RCONBatchRequest{IP: host, Port: port, Passwd: "pw", Msgs: msgs, Auth: "key123"})
-	w := postRCON(t, rconBatchHandler("key123"), "/api/icu/daemon/rcon/batch", string(body))
+	w := postRCON(t, testPool(t).rconBatchHandler("key123"), "/api/icu/daemon/rcon/batch", string(body))
 	if w.Code != http.StatusOK {
 		t.Fatalf("code=%d body=%s", w.Code, w.Body.String())
 	}
@@ -405,7 +412,7 @@ func TestRconBatchKeepsGoingAfterDisconnect(t *testing.T) {
 
 	msgs := []string{"listplayers", "gamemodeproperty NumPlayers"}
 	body, _ := json.Marshal(RCONBatchRequest{IP: host, Port: port, Passwd: "pw", Msgs: msgs, Auth: "k"})
-	w := postRCON(t, rconBatchHandler("k"), "/api/icu/daemon/rcon/batch", string(body))
+	w := postRCON(t, testPool(t).rconBatchHandler("k"), "/api/icu/daemon/rcon/batch", string(body))
 	var resp RCONBatchResponse
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode: %v", err)
@@ -427,7 +434,7 @@ func TestRconBatchConnectFailure(t *testing.T) {
 		Msgs: []string{"listplayers", "gamemodeproperty NumPlayers"},
 	})
 	start := time.Now()
-	w := postRCON(t, rconBatchHandler("k"), "/api/icu/daemon/rcon/batch", string(body))
+	w := postRCON(t, testPool(t).rconBatchHandler("k"), "/api/icu/daemon/rcon/batch", string(body))
 	elapsed := time.Since(start)
 
 	var resp RCONBatchResponse
@@ -464,7 +471,7 @@ func TestRconBatchRejectsBadRequests(t *testing.T) {
 		{"empty cmd", func() RCONBatchRequest { r := base; r.Msgs = []string{" "}; return r }(), msgEN().MsgRequired},
 		{"long cmd", func() RCONBatchRequest { r := base; r.Msgs = []string{strings.Repeat("x", 1447)}; return r }(), ""},
 	}
-	h := rconBatchHandler("k")
+	h := testPool(t).rconBatchHandler("k")
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			body, _ := json.Marshal(tc.req)
@@ -487,8 +494,8 @@ func TestRconBatchRejectsBadRequests(t *testing.T) {
 // unknown paths must 404 and the endpoints are POST-only.
 func TestRouting(t *testing.T) {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/icu/daemon/rcon", rconHandler("k"))
-	mux.HandleFunc("/api/icu/daemon/rcon/batch", rconBatchHandler("k"))
+	mux.HandleFunc("/api/icu/daemon/rcon", testPool(t).rconHandler("k"))
+	mux.HandleFunc("/api/icu/daemon/rcon/batch", testPool(t).rconBatchHandler("k"))
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
@@ -580,3 +587,91 @@ func TestNewUUID(t *testing.T) {
 
 // msgEN returns the English messages so tests do not depend on the host locale.
 func msgEN() messages { return msgMap[langEN] }
+
+func testPool(t *testing.T) *sessionPool {
+	t.Helper()
+	p := newSessionPool()
+	t.Cleanup(p.close)
+	return p
+}
+
+func TestSessionAcrossEndpoints(t *testing.T) {
+	server := &fakeRCON{password: "pw", mirror: true, dropOnCmd: "drop", reply: func(cmd string) []byte { return []byte(cmd) }}
+	addr := startFakeRCON(t, server)
+	host, port := splitAddr(t, addr)
+	pool := testPool(t)
+	single := func(cmd string) int {
+		body, _ := json.Marshal(RCONRequest{IP: host, Port: port, Passwd: "pw", Msg: cmd, Auth: "k"})
+		w := postRCON(t, pool.rconHandler("k"), "/api/icu/daemon/rcon", string(body))
+		var reply RCONResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &reply); err != nil {
+			t.Fatal(err)
+		}
+		return reply.Status
+	}
+	if single("help") != 1 {
+		t.Fatal("single failed")
+	}
+	body, _ := json.Marshal(RCONBatchRequest{IP: host, Port: port, Passwd: "pw", Msgs: []string{"one", "drop", "unused"}, Auth: "k"})
+	postRCON(t, pool.rconBatchHandler("k"), "/api/icu/daemon/rcon/batch", string(body))
+	if server.commands.Load() != 3 || server.authCount.Load() != 1 {
+		t.Fatal("unexpected dispatch or reconnect")
+	}
+	if single("two") != 1 || server.authCount.Load() != 2 {
+		t.Fatal("did not reconnect on next request")
+	}
+	ctx := context.Background()
+	lease, err := pool.acquire(ctx, addr, "pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer cancel()
+	if _, err := pool.acquire(wait, addr, "pw"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("queue ignored deadline")
+	}
+	pool.release(addr, lease)
+	for i := 0; i < 4; i++ {
+		if _, err := pool.acquire(ctx, addr, "wrong"); err == nil {
+			t.Fatal("reused invalid credentials")
+		}
+	}
+	if server.authCount.Load() != 3 {
+		t.Fatal("authentication backoff failed")
+	}
+	if single("help") != 1 || server.authCount.Load() != 4 {
+		t.Fatal("credential change did not reset backoff")
+	}
+	pool.close()
+	if len(pool.entries) != 0 {
+		t.Fatal("shutdown retained idle sessions")
+	}
+}
+
+func TestConcurrentSessionRequests(t *testing.T) {
+	server := &fakeRCON{password: "pw", mirror: true, reply: func(cmd string) []byte { return []byte(cmd) }}
+	addr := startFakeRCON(t, server)
+	pool := testPool(t)
+	var wg sync.WaitGroup
+	for n := 0; n < 20; n++ {
+		wg.Add(1)
+		go func(cmd string) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			lease, err := pool.acquire(ctx, addr, "pw")
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer pool.release(addr, lease)
+			if text, err := lease.exec(ctx, cmd, time.Second); err != nil || text != cmd {
+				t.Error("mismatched response", err)
+			}
+		}(strconv.Itoa(n))
+	}
+	wg.Wait()
+	if server.authCount.Load() != 1 || server.commands.Load() != 20 {
+		t.Fatal("unexpected handshake or command count")
+	}
+}

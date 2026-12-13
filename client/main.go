@@ -60,6 +60,7 @@ func run(w *app.Window) error {
 	ui := newUI(w)
 	ui.st = st
 	ui.net = newRconService(w)
+	defer ui.net.close()
 	if err != nil {
 		ui.warn = err.Error()
 	} else if corrupt != "" {

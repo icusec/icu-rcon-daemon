@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -21,10 +22,11 @@ import (
 // tests. It mirrors empty end markers like Sandstorm and can split large
 // replies the same way (4082-byte packets).
 type fakeRconServer struct {
-	password string
-	reply    func(cmd string) []byte // nil means no reply
-	chunk    int
-	mirror   bool
+	authCount atomic.Int32
+	password  string
+	reply     func(cmd string) []byte // nil means no reply
+	chunk     int
+	mirror    bool
 }
 
 func startFakeRcon(t *testing.T, s *fakeRconServer) (string, int) {
@@ -57,6 +59,7 @@ func (s *fakeRconServer) serve(conn net.Conn) {
 		}
 		switch typ {
 		case rconAuth:
+			s.authCount.Add(1)
 			rid := reqid
 			if string(body) != s.password {
 				rid = -1
@@ -294,5 +297,25 @@ func TestExecDaemonLargeResponse(t *testing.T) {
 	}
 	if len(got) != len(big) {
 		t.Fatalf("truncated response: got %d bytes, want %d", len(got), len(big))
+	}
+}
+
+func TestDirectSession(t *testing.T) {
+	server := &fakeRconServer{password: "pw", mirror: true, reply: func(cmd string) []byte { return []byte(cmd) }}
+	host, port := startFakeRcon(t, server)
+	e := &ServerEntry{ID: "example", RconHost: host, RconPort: port, RconPass: "pw"}
+	s := newRconService(nil)
+	defer s.close()
+	for _, cmd := range []string{"first", "second"} {
+		if text, err := s.directCommand(context.Background(), e, cmd); err != nil || text != cmd {
+			t.Fatal("unexpected reply", err)
+		}
+	}
+	if server.authCount.Load() != 1 {
+		t.Fatal("expected one handshake")
+	}
+	e.RconPass = "wrong"
+	if _, err := s.directCommand(context.Background(), e, "third"); !errors.Is(err, errRconAuth) {
+		t.Fatal("credentials not checked")
 	}
 }
