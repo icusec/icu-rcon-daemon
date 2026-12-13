@@ -528,6 +528,9 @@ func TestRouting(t *testing.T) {
 }
 
 func TestTargetAddr(t *testing.T) {
+	if targetAddr("::ffff:127.0.0.1", 27112) != targetAddr("127.0.0.1", 27112) {
+		t.Fatal("mapped IPv4 alias split the session")
+	}
 	if got := targetAddr("1.2.3.4", 27112); got != "1.2.3.4:27112" {
 		t.Fatalf("got %q", got)
 	}
@@ -673,5 +676,33 @@ func TestConcurrentSessionRequests(t *testing.T) {
 	wg.Wait()
 	if server.authCount.Load() != 1 || server.commands.Load() != 20 {
 		t.Fatal("unexpected handshake or command count")
+	}
+}
+
+func TestIdleSessionSharedByHTTPCallers(t *testing.T) {
+	server := &fakeRCON{password: "pw", mirror: true, reply: func(cmd string) []byte { return []byte(cmd) }}
+	addr := startFakeRCON(t, server)
+	host, port := splitAddr(t, addr)
+	pool := testPool(t)
+	single := pool.rconHandler("k")
+	batch := pool.rconBatchHandler("k")
+	for i := 0; i < 10; i++ {
+		body, _ := json.Marshal(RCONBatchRequest{IP: host, Port: port, Passwd: "pw", Msgs: []string{"list", "count"}, Auth: "k"})
+		w := postRCON(t, batch, "/api/icu/daemon/rcon/batch", string(body))
+		var results RCONBatchResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &results); err != nil || len(results.Results) != 2 || results.Results[1].Status != 1 {
+			t.Fatal("batch failed")
+		}
+		body, _ = json.Marshal(RCONRequest{IP: "::ffff:" + host, Port: port, Passwd: "pw", Msg: "help", Auth: "k"})
+		if decodeResponse(t, postRCON(t, single, "/api/icu/daemon/rcon", string(body))).Status != 1 {
+			t.Fatal("single failed")
+		}
+		entry := pool.entries[addr]
+		if entry == nil || entry.conn == nil || entry.expiry != nil {
+			t.Fatal("live session scheduled for idle eviction")
+		}
+	}
+	if server.authCount.Load() != 1 || server.commands.Load() != 30 {
+		t.Fatal("requests did not share one connection")
 	}
 }

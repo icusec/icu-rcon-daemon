@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,11 +23,12 @@ import (
 // tests. It mirrors empty end markers like Sandstorm and can split large
 // replies the same way (4082-byte packets).
 type fakeRconServer struct {
-	authCount atomic.Int32
-	password  string
-	reply     func(cmd string) []byte // nil means no reply
-	chunk     int
-	mirror    bool
+	shortRoster bool
+	authCount   atomic.Int32
+	password    string
+	reply       func(cmd string) []byte // nil means no reply
+	chunk       int
+	mirror      bool
 }
 
 func startFakeRcon(t *testing.T, s *fakeRconServer) (string, int) {
@@ -70,6 +72,16 @@ func (s *fakeRconServer) serve(conn net.Conn) {
 				_ = writeClientTestPacket(conn, reqid, respValue, nil)
 			}
 		case rconExec:
+			if s.shortRoster && string(body) == "listplayers" {
+				packet := make([]byte, 17)
+				binary.LittleEndian.PutUint32(packet, 11)
+				binary.LittleEndian.PutUint32(packet[4:], uint32(reqid))
+				copy(packet[12:], "猫")
+				if _, err := conn.Write(packet); err != nil {
+					return
+				}
+				continue
+			}
 			if s.reply == nil {
 				continue
 			}
@@ -301,11 +313,14 @@ func TestExecDaemonLargeResponse(t *testing.T) {
 }
 
 func TestDirectSession(t *testing.T) {
-	server := &fakeRconServer{password: "pw", mirror: true, reply: func(cmd string) []byte { return []byte(cmd) }}
+	server := &fakeRconServer{shortRoster: true, password: "pw", mirror: true, reply: func(cmd string) []byte { return []byte(cmd) }}
 	host, port := startFakeRcon(t, server)
 	e := &ServerEntry{ID: "example", RconHost: host, RconPort: port, RconPass: "pw"}
 	s := newRconService(nil)
 	defer s.close()
+	if text, err := s.directCommand(context.Background(), e, "listplayers"); err != nil || text != "猫" {
+		t.Fatal("roster response", err)
+	}
 	for _, cmd := range []string{"first", "second"} {
 		if text, err := s.directCommand(context.Background(), e, cmd); err != nil || text != cmd {
 			t.Fatal("unexpected reply", err)
@@ -317,5 +332,39 @@ func TestDirectSession(t *testing.T) {
 	e.RconPass = "wrong"
 	if _, err := s.directCommand(context.Background(), e, "third"); !errors.Is(err, errRconAuth) {
 		t.Fatal("credentials not checked")
+	}
+}
+
+func TestDirectAliasesShareSession(t *testing.T) {
+	server := &fakeRconServer{password: "pw", mirror: true, reply: func(cmd string) []byte { return []byte(cmd) }}
+	host, port := startFakeRcon(t, server)
+	service := newRconService(nil)
+	defer service.close()
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			alias := host
+			if i%2 != 0 {
+				alias = "::ffff:" + host
+			}
+			id := strconv.Itoa(i)
+			e := &ServerEntry{ID: id, RconHost: alias, RconPort: port, RconPass: "pw"}
+			if got, err := service.directCommand(context.Background(), e, id); err != nil || got != id {
+				t.Error("mismatched response", err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	service.forget("0")
+	if server.authCount.Load() != 1 || len(service.direct) != 1 {
+		t.Fatal("saved entries split the connection")
+	}
+	for i := 1; i < 10; i++ {
+		service.forget(strconv.Itoa(i))
+	}
+	if len(service.direct) != 0 {
+		t.Fatal("last entry did not release connection")
 	}
 }

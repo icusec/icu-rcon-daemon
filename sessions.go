@@ -11,7 +11,7 @@ import (
 )
 
 // Each endpoint has one exclusive lease. Waiters count towards the request
-// budget and hold a reference so idle cleanup cannot split a queue in two.
+// budget and hold a reference so cleanup cannot split a queue in two.
 type sessionPool struct {
 	mu      sync.Mutex
 	entries map[string]*session
@@ -19,9 +19,9 @@ type sessionPool struct {
 }
 
 type session struct {
-	gate chan struct{}
-	refs int
-	idle *time.Timer
+	gate   chan struct{}
+	refs   int
+	expiry *time.Timer
 
 	// Protected by gate while leased.
 	key      [32]byte
@@ -49,9 +49,9 @@ func (p *sessionPool) acquire(ctx context.Context, addr, password string) (*sess
 		s = &session{gate: make(chan struct{}, 1)}
 		p.entries[addr] = s
 	}
-	if s.idle != nil {
-		s.idle.Stop()
-		s.idle = nil
+	if s.expiry != nil {
+		s.expiry.Stop()
+		s.expiry = nil
 	}
 	s.refs++
 	p.mu.Unlock()
@@ -148,16 +148,25 @@ func (p *sessionPool) unref(addr string, s *session) {
 		delete(p.entries, addr)
 		return
 	}
+	// Healthy sessions live until shutdown or a credential change. Only
+	// disconnected entries need a timer to forget their backoff state.
+	if s.conn != nil {
+		return
+	}
+	if s.failures == 0 {
+		delete(p.entries, addr)
+		return
+	}
 	var timer *time.Timer
 	timer = time.AfterFunc(5*time.Minute, func() {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		if s.idle == timer && p.entries[addr] == s {
+		if s.expiry == timer && p.entries[addr] == s {
 			s.drop()
 			delete(p.entries, addr)
 		}
 	})
-	s.idle = timer
+	s.expiry = timer
 }
 
 func (p *sessionPool) close() {
@@ -166,7 +175,9 @@ func (p *sessionPool) close() {
 	p.closed = true
 	for addr, s := range p.entries {
 		if s.refs == 0 {
-			s.idle.Stop()
+			if s.expiry != nil {
+				s.expiry.Stop()
+			}
 			s.drop()
 			delete(p.entries, addr)
 		}

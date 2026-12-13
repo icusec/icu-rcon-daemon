@@ -109,7 +109,9 @@ func (u *ui) saveDialogForm() {
 		u.toastMsg("√ " + L.Save)
 		return
 	}
+	changedTarget := false
 	err = u.st.update(u.editID, func(e *ServerEntry) {
+		changedTarget = e.Mode != mode || e.RconHost != rHost || e.RconPort != rp || e.RconPass != rPass
 		e.Name, e.Mode = name, mode
 		e.DaemonHost, e.DaemonPort, e.AuthKey = dHost, dp, auth
 		e.RconHost, e.RconPort, e.RconPass = rHost, rp, rPass
@@ -120,7 +122,9 @@ func (u *ui) saveDialogForm() {
 		return
 	}
 	u.closeDialog()
-	u.net.forget(u.editID)
+	if changedTarget {
+		u.net.forget(u.editID)
+	}
 	u.reloadStore(u.editID)
 	u.toastMsg("√ " + L.Save)
 }

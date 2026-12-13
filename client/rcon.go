@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -11,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,6 +63,7 @@ var (
 )
 
 type rconConn struct {
+	reader  *bufio.Reader
 	conn    net.Conn
 	readbuf []byte
 	reqid   int32
@@ -90,6 +93,7 @@ func rconDial(ctx context.Context, host string, port int, password string, timeo
 
 	c := &rconConn{
 		conn:    conn,
+		reader:  bufio.NewReader(conn),
 		reqid:   int32(time.Now().UnixNano()%1_000_000) + 1000,
 		readbuf: make([]byte, rconMaxPacketBytes),
 	}
@@ -168,12 +172,12 @@ func (c *rconConn) exec(cmd string, timeout time.Duration) (string, error) {
 		c.dead = true
 		return "", rconWrapClosed(err)
 	}
-	return c.collect(commandID, markerID, deadline)
+	return c.collect(commandID, markerID, deadline, strings.EqualFold(strings.TrimSpace(cmd), "listplayers"))
 }
 
 // collect reads packets until the server mirrors the empty end marker after at
 // least one data packet, or until the stream goes quiet.
-func (c *rconConn) collect(commandID, markerID int32, deadline time.Time) (string, error) {
+func (c *rconConn) collect(commandID, markerID int32, deadline time.Time, roster bool) (string, error) {
 	var out []byte
 	sawCommandPacket := false
 
@@ -192,7 +196,11 @@ func (c *rconConn) collect(commandID, markerID int32, deadline time.Time) (strin
 			wait = left
 		}
 
-		requestID, respType, body, err := c.readPacket(wait)
+		var rosterID int32
+		if roster {
+			rosterID = commandID
+		}
+		requestID, respType, body, err := c.readFrame(wait, rosterID)
 		if err != nil {
 			if isRconTimeout(err) {
 				if time.Now().Before(deadline) {
@@ -233,7 +241,11 @@ func (c *rconConn) collect(commandID, markerID int32, deadline time.Time) (strin
 			sawCommandPacket = true
 			// Ask for the end marker only now; sending it with the command
 			// makes Sandstorm mirror it before the output exists.
-			_ = c.writeCmd(markerID, respValue, "", rconTimeLeft(deadline))
+			if !roster {
+				if err := c.writeCmd(markerID, respValue, "", rconTimeLeft(deadline)); err != nil {
+					c.dead = true
+				}
+			}
 		}
 
 		if len(out)+len(body) > rconMaxResponseBytes {
@@ -287,13 +299,17 @@ func (c *rconConn) writeCmd(id, cmdType int32, body string, timeout time.Duratio
 }
 
 func (c *rconConn) readPacket(timeout time.Duration) (int32, int32, []byte, error) {
+	return c.readFrame(timeout, 0)
+}
+
+func (c *rconConn) readFrame(timeout time.Duration, rosterID int32) (int32, int32, []byte, error) {
 	if timeout <= 0 {
 		timeout = time.Millisecond
 	}
 	_ = c.conn.SetReadDeadline(time.Now().Add(timeout))
 
 	var sizeBuf [4]byte
-	if n, err := io.ReadFull(c.conn, sizeBuf[:]); err != nil {
+	if n, err := io.ReadFull(c.reader, sizeBuf[:]); err != nil {
 		if n != 0 {
 			return 0, 0, nil, errRconFormat
 		}
@@ -307,11 +323,28 @@ func (c *rconConn) readPacket(timeout time.Duration) (int32, int32, []byte, erro
 		return 0, 0, nil, errRconFormat
 	}
 	body := c.readbuf[:dataSize]
-	if _, err := io.ReadFull(c.conn, body); err != nil {
+	if _, err := io.ReadFull(c.reader, body); err != nil {
 		return 0, 0, nil, errRconFormat
 	}
 	requestID := int32(binary.LittleEndian.Uint32(body[0:4]))
 	respType := int32(binary.LittleEndian.Uint32(body[4:8]))
+	// Keep the next request aligned when a player list advertises characters
+	// instead of bytes. Only extend the matching response, within the packet cap.
+	if rosterID != 0 && requestID == rosterID && respType == respValue && !bytes.HasSuffix(body, []byte{0, 0}) {
+		if bytes.IndexByte(body[8:len(body)-1], 0) >= 0 {
+			return 0, 0, nil, errRconFormat
+		}
+		for !bytes.HasSuffix(body, []byte{0, 0}) {
+			if len(body) == rconMaxPacketBytes {
+				return 0, 0, nil, errRconFormat
+			}
+			next, err := c.reader.ReadByte()
+			if err != nil || (body[len(body)-1] == 0 && next != 0) {
+				return 0, 0, nil, errRconFormat
+			}
+			body = append(body, next)
+		}
+	}
 	payload := body[8:]
 	if i := bytes.IndexByte(payload, 0); i >= 0 {
 		payload = payload[:i]
@@ -407,25 +440,11 @@ func execDaemon(ctx context.Context, e *ServerEntry, cmd string) (string, error)
 	return "", fmt.Errorf("无效的响应 / invalid response: %s", truncate(string(raw), 200))
 }
 
+// The one-shot CLI has no window lifecycle, so it owns a short-lived service.
 func execDirect(ctx context.Context, e *ServerEntry, cmd string) (string, error) {
-	conn, err := rconDial(ctx, e.RconHost, e.RconPort, e.RconPass, 8*time.Second)
-	if err != nil {
-		return "", err
-	}
-	defer conn.Close()
-
-	// A cancel (or timeout) closes the socket, which unblocks any read.
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-ctx.Done():
-			conn.Close()
-		case <-done:
-		}
-	}()
-
-	return conn.exec(cmd, rconCommandTimeout)
+	service := newRconService(nil)
+	defer service.close()
+	return service.directCommand(ctx, e, cmd)
 }
 
 // sanitizeOut makes server text safe for the bundled font: tabs would render
@@ -524,58 +543,92 @@ type rconTask struct {
 	IsTest   bool
 }
 
+// Multiple saved entries may point at the same endpoint. Hold the gate
+// through the entire request, including authentication and response collection.
 type directSession struct {
-	addr string
-	key  [32]byte
-	conn *rconConn
-	idle *time.Timer
+	gate  chan struct{}
+	users map[string]bool // protected by service.mu
+	key   [32]byte
+	conn  *rconConn
 }
 
-// send already serializes requests per server. Remove the idle entry while
-// in use so its timer cannot close the socket in the middle of an exchange.
+func (d *directSession) drop() {
+	if d.conn != nil {
+		d.conn.Close()
+		d.conn = nil
+	}
+}
+
 func (s *rconService) directCommand(ctx context.Context, e *ServerEntry, cmd string) (string, error) {
-	addr := net.JoinHostPort(e.RconHost, strconv.Itoa(e.RconPort))
+	host := strings.TrimSpace(e.RconHost)
+	if ip, err := netip.ParseAddr(host); err == nil {
+		host = ip.Unmap().String()
+	} else {
+		host = strings.ToLower(host)
+	}
+	addr := net.JoinHostPort(host, strconv.Itoa(e.RconPort))
 	key := sha256.Sum256([]byte(e.RconPass))
 	s.mu.Lock()
-	cached := s.direct[e.ID]
-	delete(s.direct, e.ID)
-	s.mu.Unlock()
-	if cached != nil {
-		cached.idle.Stop()
-		if cached.key != key || cached.addr != addr {
-			cached.conn.Close()
-			cached = nil
-		}
+	if s.closed || ctx.Err() != nil {
+		s.mu.Unlock()
+		return "", errRconClosed
 	}
-	if cached == nil {
-		conn, err := rconDial(ctx, e.RconHost, e.RconPort, e.RconPass, 8*time.Second)
+	d := s.direct[addr]
+	if d == nil {
+		d = &directSession{gate: make(chan struct{}, 1), users: map[string]bool{}}
+		s.direct[addr] = d
+	}
+	d.users[e.ID] = true
+	s.mu.Unlock()
+	select {
+	case d.gate <- struct{}{}:
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	defer func() {
+		s.mu.Lock()
+		if s.direct[addr] != d {
+			d.drop()
+		}
+		<-d.gate
+		s.mu.Unlock()
+	}()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if d.key != key {
+		d.drop()
+		d.key = key
+	}
+	if d.conn == nil {
+		conn, err := rconDial(ctx, host, e.RconPort, e.RconPass, 8*time.Second)
 		if err != nil {
 			return "", err
 		}
-		cached = &directSession{addr: addr, key: key, conn: conn}
+		d.conn = conn
 	}
-	conn := cached.conn
+	conn := d.conn
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	text, err := conn.exec(cmd, rconCommandTimeout)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !stop() || ctx.Err() != nil || err != nil || conn.dead {
-		conn.Close()
-		return text, err
+	if !stop() || ctx.Err() != nil {
+		d.drop()
+		return "", ctx.Err()
 	}
-	// A timer that has already fired may still be waiting for mu. Give each
-	// idle period its own identity so the old callback cannot close a new lease.
-	cached = &directSession{addr: addr, key: key, conn: conn}
-	s.direct[e.ID] = cached
-	cached.idle = time.AfterFunc(5*time.Minute, func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if s.direct[e.ID] == cached {
-			delete(s.direct, e.ID)
-			conn.Close()
-		}
-	})
-	return text, nil
+	if err != nil || conn.dead {
+		d.drop()
+	}
+	return text, err
+}
+
+// Caller holds mu. A request already using this entry will close it on return.
+func (s *rconService) removeDirect(addr string, d *directSession) {
+	delete(s.direct, addr)
+	select {
+	case d.gate <- struct{}{}:
+		d.drop()
+		<-d.gate
+	default:
+	}
 }
 
 func (s *rconService) forget(id string) {
@@ -584,27 +637,28 @@ func (s *rconService) forget(id string) {
 	if cancel := s.cancels[id]; cancel != nil {
 		cancel()
 	}
-	if entry := s.direct[id]; entry != nil {
-		entry.idle.Stop()
-		entry.conn.Close()
-		delete(s.direct, id)
+	for addr, d := range s.direct {
+		delete(d.users, id)
+		if len(d.users) == 0 {
+			s.removeDirect(addr, d)
+		}
 	}
 }
 
 func (s *rconService) close() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closed = true
 	for _, cancel := range s.cancels {
 		cancel()
 	}
-	for _, entry := range s.direct {
-		entry.idle.Stop()
-		entry.conn.Close()
+	for addr, d := range s.direct {
+		s.removeDirect(addr, d)
 	}
-	clear(s.direct)
 }
 
 type rconService struct {
+	closed   bool
 	direct   map[string]*directSession
 	w        *app.Window
 	mu       sync.Mutex

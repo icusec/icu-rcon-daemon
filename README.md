@@ -32,7 +32,7 @@ Both are **single-file Go binaries** with no runtime dependencies.
 ### Features
 
 - Converts RCON protocol to HTTP REST API (single-command and batch endpoints, zero setup)
-- **Session reuse** — Single requests and batches share one authenticated connection per endpoint. The daemon serializes requests, expires idle sessions after five minutes and reconnects on a later request after a failure. It never resends a command with an unknown outcome.
+- **Session reuse** — Single requests and batches share one authenticated connection per endpoint. Point API callers and the desktop client (Daemon mode) at the same daemon and use the same RCON address, port and credentials. The daemon serializes commands, keeps healthy connections open even when idle and reconnects on demand after a failure. Direct mode maintains its own connections in the client process. It never resends a command with an unknown outcome.
 - **Batch mode**: up to 8 read-only commands over one HTTP request and one RCON connection
 - **Correct multi-packet RCON handling** (100 KB+ responses, end-marker + quiet-gap fallback)
 - **Compressed responses**: opt-in `zstd` / `br` / `gzip` via `Accept-Encoding` (identity when absent)

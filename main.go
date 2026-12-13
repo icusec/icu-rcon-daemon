@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"strconv"
@@ -84,7 +85,13 @@ func validateTarget(ip string, port int, passwd string) string {
 
 // targetAddr builds "host:port", bracketing IPv6 literals correctly.
 func targetAddr(ip string, port int) string {
-	return net.JoinHostPort(strings.TrimSpace(ip), strconv.Itoa(port))
+	host := strings.TrimSpace(ip)
+	if addr, err := netip.ParseAddr(host); err == nil {
+		host = addr.Unmap().String()
+	} else {
+		host = strings.ToLower(host)
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
 // decodeJSONBody decodes at most maxBodyBytes of JSON into dst.
