@@ -13,9 +13,11 @@ import (
 // Each endpoint has one exclusive lease. Waiters count towards the request
 // budget and hold a reference so cleanup cannot split a queue in two.
 type sessionPool struct {
-	mu      sync.Mutex
-	entries map[string]*session
-	closed  bool
+	mu          sync.Mutex
+	entries     map[string]*session
+	localRelays map[int]int
+	httpRelays  map[int]int
+	closed      bool
 }
 
 type session struct {

@@ -359,3 +359,9 @@ go build -trimpath -ldflags "-s -w -X main.clientVersion=v1.2.0" -o ../ICURconCl
 - Project code: [MIT](LICENSE)
 - Bundled font [Noto Sans SC](https://fonts.google.com/noto/specimen/Noto+Sans+SC): [SIL Open Font License 1.1](client/assets/fonts/OFL.txt)
 - Compression: [andybalholm/brotli](https://github.com/andybalholm/brotli) (Brotli Authors, MIT-style) and [klauspost/compress](https://github.com/klauspost/compress) (BSD-3-Clause)
+
+## Optional local relay
+
+If a local RCON service already owns the game connection, add `local_relay=27015:37015` to `config.ini` and restart the daemon. Both HTTP endpoints will route loopback requests for port 27015 to the authenticated RCON listener at `127.0.0.1:37015`. Repeat the setting for additional ports. With any mapping configured, remote hosts and unlisted ports are rejected. There is no direct fallback. Use daemon mode in the desktop client, or point direct clients at the relay itself.
+
+Alternatively, `http_relay=27015:8081` forwards validated requests for port 27015 to `http://127.0.0.1:8081/internal/rcon`. The trusted service receives the original credentials and must authenticate the destination and return the same single or batch JSON response. Other ports retain their existing routing. Redirects and direct fallback are disabled.

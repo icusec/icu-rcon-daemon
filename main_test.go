@@ -706,3 +706,44 @@ func TestIdleSessionSharedByHTTPCallers(t *testing.T) {
 		t.Fatal("requests did not share one connection")
 	}
 }
+
+func TestLocalRelayAllowlist(t *testing.T) {
+	server := &fakeRCON{password: "pw", mirror: true, reply: func(cmd string) []byte { return []byte(cmd) }}
+	_, port := splitAddr(t, startFakeRCON(t, server))
+	pool := testPool(t)
+	pool.localRelays = map[int]int{27015: port}
+	if pool.destination("192.0.2.1", 27015) != "" || pool.destination("localhost", 27016) != "" {
+		t.Fatal("unlisted target accepted")
+	}
+	single, _ := json.Marshal(RCONRequest{IP: "localhost", Port: 27015, Passwd: "pw", Msg: "help", Auth: "k"})
+	postRCON(t, pool.rconHandler("k"), "/api/icu/daemon/rcon", string(single))
+	batch, _ := json.Marshal(RCONBatchRequest{IP: "::ffff:127.0.0.1", Port: 27015, Passwd: "pw", Msgs: []string{"help", "help"}, Auth: "k"})
+	postRCON(t, pool.rconBatchHandler("k"), "/api/icu/daemon/rcon/batch", string(batch))
+	if server.commands.Load() != 3 || server.authCount.Load() != 1 {
+		t.Fatal("expected one shared relay session")
+	}
+}
+
+func TestHTTPRelayFailureDoesNotDialGame(t *testing.T) {
+	game := &fakeRCON{password: "pw", mirror: true, reply: func(cmd string) []byte { return []byte(cmd) }}
+	host, port := splitAddr(t, startFakeRCON(t, game))
+	var hits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/internal/rcon" {
+			t.Error("wrong relay path")
+		}
+		hits.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer upstream.Close()
+	_, dst := splitAddr(t, upstream.Listener.Addr().String())
+	pool := testPool(t)
+	pool.httpRelays = map[int]int{port: dst}
+	single, _ := json.Marshal(RCONRequest{IP: host, Port: port, Passwd: "pw", Msg: "help", Auth: "k"})
+	postRCON(t, pool.rconHandler("k"), "/api/icu/daemon/rcon", string(single))
+	batch, _ := json.Marshal(RCONBatchRequest{IP: host, Port: port, Passwd: "pw", Msgs: []string{"help"}, Auth: "k"})
+	postRCON(t, pool.rconBatchHandler("k"), "/api/icu/daemon/rcon/batch", string(batch))
+	if hits.Load() != 2 || game.authCount.Load() != 0 {
+		t.Fatal("unexpected fallback or retry")
+	}
+}

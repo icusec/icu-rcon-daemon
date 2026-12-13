@@ -94,6 +94,24 @@ func targetAddr(ip string, port int) string {
 	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
+// A relay allowlist is exclusive. An unavailable relay must never cause a
+// second connection to the originally requested server.
+func (p *sessionPool) destination(ip string, port int) string {
+	if len(p.localRelays) == 0 {
+		return targetAddr(ip, port)
+	}
+	host := strings.TrimSpace(ip)
+	addr, err := netip.ParseAddr(host)
+	if !strings.EqualFold(host, "localhost") && (err != nil || !addr.Unmap().IsLoopback()) {
+		return ""
+	}
+	dst, ok := p.localRelays[port]
+	if !ok {
+		return ""
+	}
+	return targetAddr("127.0.0.1", dst)
+}
+
 // decodeJSONBody decodes at most maxBodyBytes of JSON into dst.
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
@@ -134,7 +152,14 @@ func (p *sessionPool) rconHandler(authKey string) http.HandlerFunc {
 		}
 
 		start := time.Now()
-		addr := targetAddr(req.IP, req.Port)
+		if p.forwardHTTP(w, r, req.Port, req) {
+			return
+		}
+		addr := p.destination(req.IP, req.Port)
+		if addr == "" {
+			writeJSON(w, r, RCONResponse{Status: 0, Msg: m.InvalidTarget})
+			return
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), singleCommandTimeout+20*time.Second)
 		defer cancel()
 		conn, err := p.acquire(ctx, addr, req.Passwd)
@@ -213,7 +238,14 @@ func (p *sessionPool) rconBatchHandler(authKey string) http.HandlerFunc {
 		deadline := start.Add(batchTimeout)
 		results := make([]RCONBatchResult, len(req.Msgs))
 
-		addr := targetAddr(req.IP, req.Port)
+		if p.forwardHTTP(w, r, req.Port, req) {
+			return
+		}
+		addr := p.destination(req.IP, req.Port)
+		if addr == "" {
+			writeJSON(w, r, RCONBatchResponse{Status: 0, Msg: m.InvalidTarget})
+			return
+		}
 		ctx, cancel := context.WithDeadline(r.Context(), deadline)
 		defer cancel()
 		conn, err := p.acquire(ctx, addr, req.Passwd)
@@ -271,6 +303,8 @@ func main() {
 
 	m := t()
 	pool := newSessionPool()
+	pool.localRelays = cfg.LocalRelays
+	pool.httpRelays = cfg.HTTPRelays
 	defer pool.close()
 	serveMux := http.NewServeMux()
 	serveMux.Handle("/api/icu/daemon/rcon", acceptEncodingMiddleware(pool.rconHandler(cfg.AuthKey)))

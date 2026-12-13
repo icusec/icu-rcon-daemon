@@ -6,12 +6,16 @@ permissions:
 on:
   push:
     branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
   workflow_dispatch:
     inputs:
       version:
         description: 'Release version (e.g. v1.2.0)'
         required: true
-        default: 'v1.2.0'
+        default: 'v1.2.1'
+
+env:
+  RELEASE_VERSION: ${{ github.event.inputs.version || (github.ref_type == 'tag' && github.ref_name) || 'dev' }}
 
 jobs:
   build:
@@ -27,23 +31,23 @@ jobs:
 
       - name: Build daemon (Linux)
         run: |
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.Version=${{ github.event.inputs.version || 'dev' }}" -o ICURconDaemon-linux-amd64 .
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.Version=$RELEASE_VERSION" -o ICURconDaemon-linux-amd64 .
 
       - name: Build daemon (Windows)
         run: |
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.Version=${{ github.event.inputs.version || 'dev' }}" -o ICURconDaemon-windows-amd64.exe .
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.Version=$RELEASE_VERSION" -o ICURconDaemon-windows-amd64.exe .
 
       - name: Build client (Linux)
         working-directory: client
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends libgl1-mesa-dev xorg-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libwayland-dev > /dev/null
-          CGO_ENABLED=1 go build -tags novulkan -trimpath -ldflags '-s -w -X main.clientVersion=${{ github.event.inputs.version || 'dev' }}' -o ../ICURconClient-linux-amd64 .
+          CGO_ENABLED=1 go build -tags novulkan -trimpath -ldflags "-s -w -X main.clientVersion=$RELEASE_VERSION" -o ../ICURconClient-linux-amd64 .
 
       - name: Build client (Windows)
         working-directory: client
         run: |
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -H=windowsgui -X main.clientVersion=${{ github.event.inputs.version || 'dev' }}" -o ../ICURconClient-windows-amd64.exe .
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -H=windowsgui -X main.clientVersion=$RELEASE_VERSION" -o ../ICURconClient-windows-amd64.exe .
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
@@ -58,7 +62,7 @@ jobs:
   release:
     needs: build
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
     steps:
       - name: Download Artifacts
         uses: actions/download-artifact@v4
@@ -68,8 +72,8 @@ jobs:
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event.inputs.version }}
-          name: Release ${{ github.event.inputs.version }}
+          tag_name: ${{ env.RELEASE_VERSION }}
+          name: Release ${{ env.RELEASE_VERSION }}
           files: |
             ICURconDaemon-linux-amd64
             ICURconDaemon-windows-amd64.exe

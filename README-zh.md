@@ -379,3 +379,9 @@ go build -trimpath -ldflags "-s -w -X main.clientVersion=v1.2.0" -o ../ICURconCl
 - 本项目代码：[MIT](LICENSE)
 - 客户端内嵌字体 [Noto Sans SC](https://fonts.google.com/noto/specimen/Noto+Sans+SC)：[SIL Open Font License 1.1](client/assets/fonts/OFL.txt)
 - 压缩库：[andybalholm/brotli](https://github.com/andybalholm/brotli)（Brotli Authors，MIT 风格）与 [klauspost/compress](https://github.com/klauspost/compress)（BSD-3-Clause）
+
+## 可选的本机转发
+
+如果本机已有服务持有游戏连接，可以在 `config.ini` 添加 `local_relay=27015:37015` 并重启。单条与批量接口会把发往回环地址 27015 端口的请求交给 `127.0.0.1:37015` 的 RCON 服务认证和执行。每个端口单独写一行。启用后仅接受已配置的回环目标，失败时不会尝试直连。桌面客户端可使用守护程序模式，或直接填写转发入口地址。
+
+也可用 `http_relay=27015:8081` 将目标端口为 27015 的请求交给 `http://127.0.0.1:8081/internal/rcon`。仅配置可信服务，它会收到原始凭据，须验证目标权限并按原单条或批量格式返回 JSON。其余端口保持原有路由，不跟随重定向，转发失败不回退直连。

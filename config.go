@@ -12,8 +12,10 @@ import (
 )
 
 type Config struct {
-	Port    string
-	AuthKey string
+	Port        string
+	AuthKey     string
+	LocalRelays map[int]int
+	HTTPRelays  map[int]int
 }
 
 const configFile = "config.ini"
@@ -42,6 +44,25 @@ func loadConfig() *Config {
 		key := strings.TrimSpace(parts[0])
 		value := strings.TrimSpace(parts[1])
 		switch key {
+		case "local_relay", "http_relay":
+			from, to, ok := strings.Cut(value, ":")
+			if !ok || !validPort(from) || !validPort(to) {
+				log.Fatal("Invalid relay port pair")
+			}
+			if cfg.LocalRelays == nil {
+				cfg.LocalRelays = make(map[int]int)
+				cfg.HTTPRelays = make(map[int]int)
+			}
+			src, _ := strconv.Atoi(from)
+			dst, _ := strconv.Atoi(to)
+			if src == dst || cfg.LocalRelays[src] != 0 || cfg.HTTPRelays[src] != 0 {
+				log.Fatal("Invalid or duplicate relay source")
+			}
+			if key == "http_relay" {
+				cfg.HTTPRelays[src] = dst
+			} else {
+				cfg.LocalRelays[src] = dst
+			}
 		case "port":
 			cfg.Port = value
 		case "authkey":
