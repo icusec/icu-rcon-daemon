@@ -322,6 +322,10 @@ func (r *RemoteConsole) collect(commandID, markerID int32, deadline time.Time, r
 			rosterID = commandID
 		}
 		requestID, respType, body, err := r.readFrame(wait, rosterID)
+		if err == errRosterQuiet && time.Now().Before(deadline) && len(out)+len(body) <= maxResponseBytes {
+			r.needsFlush = false
+			return string(append(out, body...)), nil
+		}
 		if err != nil {
 			if isTimeout(err) {
 				if time.Now().Before(deadline) {
@@ -444,6 +448,8 @@ func (r *RemoteConsole) readPacket(timeout time.Duration) (int32, int32, []byte,
 	return r.readFrame(timeout, 0)
 }
 
+var errRosterQuiet = errors.New("roster ended at declared frame length")
+
 func (r *RemoteConsole) readFrame(timeout time.Duration, rosterID int32) (int32, int32, []byte, error) {
 	r.readmu.Lock()
 	defer r.readmu.Unlock()
@@ -478,11 +484,20 @@ func (r *RemoteConsole) readFrame(timeout time.Duration, rosterID int32) (int32,
 		if !bytes.HasSuffix(body, []byte{0, 0}) && bytes.IndexByte(body[8:len(body)-1], 0) >= 0 {
 			return 0, 0, nil, ErrUnexpectedFormat
 		}
+		if gap := r.cfg.QuietGap; gap > 0 && gap < timeout {
+			_ = r.conn.SetReadDeadline(time.Now().Add(gap))
+		}
 		for !bytes.HasSuffix(body, []byte{0, 0}) {
 			if len(body) == maxPacketBytes {
 				return 0, 0, nil, ErrUnexpectedFormat
 			}
 			next, err := r.reader.ReadByte()
+			// All advertised bytes arrived. Some servers omit one or both final
+			// NULs. Silence at this boundary is safe only before any extension.
+			if isTimeout(err) && len(body) == dataSize {
+				payload := bytes.TrimSuffix(body[8:], []byte{0})
+				return rosterID, respResponse, payload, errRosterQuiet
+			}
 			if err != nil || (body[len(body)-1] == 0 && next != 0) {
 				return 0, 0, nil, ErrUnexpectedFormat
 			}

@@ -201,6 +201,10 @@ func (c *rconConn) collect(commandID, markerID int32, deadline time.Time, roster
 			rosterID = commandID
 		}
 		requestID, respType, body, err := c.readFrame(wait, rosterID)
+		if err == errRosterQuiet && time.Now().Before(deadline) && len(out)+len(body) <= rconMaxResponseBytes {
+			c.needsFlush = false
+			return string(append(out, body...)), nil
+		}
 		if err != nil {
 			if isRconTimeout(err) {
 				if time.Now().Before(deadline) {
@@ -302,6 +306,8 @@ func (c *rconConn) readPacket(timeout time.Duration) (int32, int32, []byte, erro
 	return c.readFrame(timeout, 0)
 }
 
+var errRosterQuiet = errors.New("roster ended at declared frame length")
+
 func (c *rconConn) readFrame(timeout time.Duration, rosterID int32) (int32, int32, []byte, error) {
 	if timeout <= 0 {
 		timeout = time.Millisecond
@@ -334,11 +340,20 @@ func (c *rconConn) readFrame(timeout time.Duration, rosterID int32) (int32, int3
 		if bytes.IndexByte(body[8:len(body)-1], 0) >= 0 {
 			return 0, 0, nil, errRconFormat
 		}
+		if gap := rconQuietGap; gap > 0 && gap < timeout {
+			_ = c.conn.SetReadDeadline(time.Now().Add(gap))
+		}
 		for !bytes.HasSuffix(body, []byte{0, 0}) {
 			if len(body) == rconMaxPacketBytes {
 				return 0, 0, nil, errRconFormat
 			}
 			next, err := c.reader.ReadByte()
+			// All advertised bytes arrived. Some servers omit one or both final
+			// NULs. Silence at this boundary is safe only before any extension.
+			if isRconTimeout(err) && len(body) == dataSize {
+				payload := bytes.TrimSuffix(body[8:], []byte{0})
+				return rosterID, respValue, payload, errRosterQuiet
+			}
 			if err != nil || (body[len(body)-1] == 0 && next != 0) {
 				return 0, 0, nil, errRconFormat
 			}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -366,5 +367,32 @@ func TestDirectAliasesShareSession(t *testing.T) {
 	}
 	if len(service.direct) != 0 {
 		t.Fatal("last entry did not release connection")
+	}
+}
+
+func TestRosterMissingFinalNulKeepsSession(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	c := &rconConn{conn: client, reader: bufio.NewReader(client), readbuf: make([]byte, 65536)}
+	go func() {
+		for _, payload := range []string{"text\x00", "data"} {
+			req := make([]byte, 14+len("listplayers"))
+			if _, err := io.ReadFull(server, req); err != nil {
+				return
+			}
+			frame := make([]byte, 12+len(payload))
+			binary.LittleEndian.PutUint32(frame, uint32(len(frame)-4))
+			copy(frame[4:8], req[4:8])
+			copy(frame[12:], payload)
+			if _, err := server.Write(frame); err != nil {
+				return
+			}
+		}
+	}()
+	for _, want := range []string{"text", "data"} {
+		if out, err := c.exec("listplayers", 2*time.Second); err != nil || out != want || c.dead {
+			t.Fatalf("roster %q: %v, dead=%v", out, err, c.dead)
+		}
 	}
 }
